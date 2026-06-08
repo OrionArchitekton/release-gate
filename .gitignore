@@ -1,0 +1,26 @@
+# Python virtual environments and caches
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Environment secrets
+.env
+.env.*
+doppler.yaml
+
+# Local scratch scripts and logs
+scratch_*.py
+inspect_*.txt
+inspect_*.json
+phoenix_mcp_tools.txt
+
+# OS specific
+.DS_Store
+Thumbs.db
