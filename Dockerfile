@@ -34,5 +34,5 @@ COPY fixtures/ ./fixtures/
 # Expose port 8080 (Cloud Run default)
 EXPOSE 8080
 
-# Start the application using uvicorn
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]
+# Start the application using uvicorn with direct exec signal handling
+CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}
