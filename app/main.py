@@ -1,7 +1,8 @@
 import os
 import json
 import asyncio
-from fastapi import FastAPI, HTTPException, Request
+from datetime import datetime, timezone
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -54,75 +55,123 @@ async def run_sse():
                 new_message=new_message
             )
             
+            verdict_emitted = False
             async for event in events_gen:
                 sse_data = None
                 
-                # Check for final output / verdict
-                if hasattr(event, "output") and event.output:
-                    # Find and parse JSON verdict block
+                # 1. Process structured parts from the event content
+                if hasattr(event, "content") and event.content:
+                    parts = getattr(event.content, "parts", []) or []
+                    for part in parts:
+                        sse_part_data = None
+                        
+                        # A. Check for function/tool call
+                        if getattr(part, "function_call", None):
+                            fc = part.function_call
+                            sse_part_data = {
+                                "type": "tool_call",
+                                "calls": [{
+                                    "name": getattr(fc, "name", ""),
+                                    "args": getattr(fc, "args", {})
+                                }]
+                            }
+                        
+                        # B. Check for function/tool response
+                        elif getattr(part, "function_response", None):
+                            fr = part.function_response
+                            response_val = getattr(fr, "response", "")
+                            if isinstance(response_val, dict):
+                                response_str = json.dumps(response_val)
+                            else:
+                                response_str = str(response_val)
+                            sse_part_data = {
+                                "type": "tool_response",
+                                "response": response_str
+                            }
+                        
+                        # C. Check for reasoning/thought
+                        elif getattr(part, "thought", None) and getattr(part, "text", None):
+                            sse_part_data = {
+                                "type": "thought",
+                                "text": part.text
+                            }
+                        
+                        # D. Check for text or embedded JSON block
+                        elif getattr(part, "text", None):
+                            text = part.text
+                            json_start = text.find("```json")
+                            json_end = text.rfind("```")
+                            if json_start != -1 and json_end > json_start:
+                                json_str = text[json_start+7:json_end].strip()
+                                try:
+                                    verdict_json = json.loads(json_str)
+                                    if "decision" in verdict_json:
+                                        sse_part_data = {
+                                            "type": "verdict",
+                                            "data": verdict_json
+                                        }
+                                        verdict_emitted = True
+                                    else:
+                                        sse_part_data = {
+                                            "type": "text",
+                                            "text": text
+                                        }
+                                except Exception:
+                                    sse_part_data = {
+                                        "type": "text",
+                                        "text": text
+                                    }
+                            else:
+                                sse_part_data = {
+                                    "type": "text",
+                                    "text": text
+                                }
+                        
+                        if sse_part_data:
+                            yield f"data: {json.dumps(sse_part_data)}\n\n"
+                            await asyncio.sleep(0.01)
+                
+                # 2. Check for final output fallback if verdict not yet parsed and emitted
+                if not verdict_emitted and hasattr(event, "output") and event.output:
                     text = event.output
                     json_start = text.find("```json")
                     json_end = text.rfind("```")
-                    
-                    if json_start != -1 and json_end != -1:
+                    if json_start != -1 and json_end > json_start:
                         json_str = text[json_start+7:json_end].strip()
                         try:
                             verdict_json = json.loads(json_str)
-                            sse_data = {
-                                "type": "verdict",
-                                "data": verdict_json
-                            }
-                        except Exception as parse_err:
-                            sse_data = {
-                                "type": "error",
-                                "message": f"Error parsing verdict JSON: {parse_err}",
-                                "raw": text
-                            }
-                    else:
+                            if "decision" in verdict_json:
+                                sse_data = {
+                                    "type": "verdict",
+                                    "data": verdict_json
+                                }
+                                yield f"data: {json.dumps(sse_data)}\n\n"
+                                verdict_emitted = True
+                        except Exception:
+                            pass
+                
+                # 3. Legacy fallbacks to keep the event stream robust under all circumstances
+                if not sse_data and not verdict_emitted:
+                    if hasattr(event, "tool_calls") and event.tool_calls:
+                        calls = []
+                        for tc in event.tool_calls:
+                            calls.append({
+                                "name": getattr(tc, "name", "unknown"),
+                                "args": getattr(tc, "args", {})
+                            })
                         sse_data = {
-                            "type": "verdict_text",
-                            "text": text
+                            "type": "tool_call",
+                            "calls": calls
                         }
-                
-                # Check for active thought/reasoning chunks
-                elif hasattr(event, "content") and event.content:
-                    for part in getattr(event.content, "parts", []):
-                        if getattr(part, "thought", None):
-                            # Yield a thought chunk
-                            sse_data = {
-                                "type": "thought",
-                                "text": part.text if hasattr(part, "text") and part.text else "Reasoning..."
-                            }
-                        elif getattr(part, "text", None):
-                            sse_data = {
-                                "type": "text",
-                                "text": part.text
-                            }
-                
-                # Check for active tool calls
-                elif hasattr(event, "tool_calls") and event.tool_calls:
-                    calls = []
-                    for tc in event.tool_calls:
-                        calls.append({
-                            "name": getattr(tc, "name", "unknown"),
-                            "args": getattr(tc, "args", {})
-                        })
-                    sse_data = {
-                        "type": "tool_call",
-                        "calls": calls
-                    }
-                
-                # Check for tool execution responses
-                elif hasattr(event, "tool_response") and event.tool_response:
-                    sse_data = {
-                        "type": "tool_response",
-                        "response": str(event.tool_response)
-                    }
-                
-                if sse_data:
-                    yield f"data: {json.dumps(sse_data)}\n\n"
-                    # Small sleep to prevent swamping the event loop
-                    await asyncio.sleep(0.01)
+                    elif hasattr(event, "tool_response") and event.tool_response:
+                        sse_data = {
+                            "type": "tool_response",
+                            "response": str(event.tool_response)
+                        }
+                    
+                    if sse_data:
+                        yield f"data: {json.dumps(sse_data)}\n\n"
+                        await asyncio.sleep(0.01)
             
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
             
@@ -146,15 +195,30 @@ async def approve_gate(req: GateApprovalRequest):
     phoenix_api_key = os.environ.get("PHOENIX_API_KEY")
     prompt_name = "releasegate"
     
+    model_id = os.environ.get("GEMINI_MODEL_ID")
+    if not model_id:
+        raise HTTPException(
+            status_code=500,
+            detail="GEMINI_MODEL_ID environment variable is missing. Configure GEMINI_MODEL_ID to continue."
+        )
+    
     env = os.environ.copy()
     
-    # Initialize the Phoenix MCP Toolset
+    # Initialize the Phoenix MCP Toolset with filtered tools
     toolset = McpToolset(
         connection_params=StdioServerParameters(
             command="phoenix-mcp",
             args=["--baseUrl", phoenix_host, "--apiKey", phoenix_api_key],
             env=env
-        )
+        ),
+        tool_filter=[
+            "list-traces",
+            "get-spans",
+            "get-trace",
+            "upsert-prompt",
+            "get-prompt-by-identifier",
+            "add-prompt-version-tag"
+        ]
     )
     
     try:
@@ -162,14 +226,15 @@ async def approve_gate(req: GateApprovalRequest):
         tools_dict = {t.name: tool for t in tools for tool in [t]}
         dummy_context = MagicMock()
         
-        # Build our audit data structure
+        # Build our dynamic, fully auditable record
         audit_data = {
             "decision": req.decision,
             "override_notes": req.override_notes,
             "rationale": req.rationale,
             "risks": req.risks,
             "auditor": "Human operator via Release Gate UI",
-            "timestamp": "2026-06-08T02:00:00Z" # Or dynamic time if preferred
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "model_name": model_id
         }
         
         # Step 1: Upsert the prompt (Idempotent update by overwriting the 'releasegate' name)
@@ -182,7 +247,7 @@ async def approve_gate(req: GateApprovalRequest):
                 "description": "Agentic Release Gate Decision and Audit Log",
                 "template": json.dumps(audit_data, indent=2),
                 "model_provider": "GOOGLE",
-                "model_name": "gemini-2.5-flash"
+                "model_name": model_id
             },
             tool_context=dummy_context
         )
@@ -227,6 +292,5 @@ async def approve_gate(req: GateApprovalRequest):
         await toolset.close()
 
 # Mount Static Files for the Single Page Dashboard
-# Make sure to create the app/web directory before mounting!
 os.makedirs("app/web", exist_ok=True)
 app.mount("/", StaticFiles(directory="app/web", html=True), name="web")

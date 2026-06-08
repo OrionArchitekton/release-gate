@@ -35,21 +35,30 @@ def create_evaluation_runner(session_service_uri: str = "memory://") -> tuple[Ru
     phoenix_api_key = os.environ.get("PHOENIX_API_KEY")
     phoenix_project = os.environ.get("PHOENIX_PROJECT", "release-gate-demo")
     
-    # We use gemini-2.5-flash as the fallback model but let's check environment first
-    model_id = os.environ.get(
-        "GEMINI_MODEL_ID",
-        "projects/rapid-agent-hackathon-498706/locations/us-central1/publishers/google/models/gemini-2.5-flash"
-    )
+    model_id = os.environ.get("GEMINI_MODEL_ID")
+    if not model_id:
+        raise ValueError(
+            "GEMINI_MODEL_ID environment variable is missing. "
+            "Please configure GEMINI_MODEL_ID in Doppler to ensure compliance with the Gemini 3 hackathon requirement."
+        )
     
     env = os.environ.copy()
     
-    # Instantiate MCP Toolset for Arize Phoenix
+    # Instantiate MCP Toolset for Arize Phoenix with target tool filtering
     toolset = McpToolset(
         connection_params=StdioServerParameters(
             command="phoenix-mcp",
             args=["--baseUrl", phoenix_host, "--apiKey", phoenix_api_key],
             env=env
-        )
+        ),
+        tool_filter=[
+            "list-traces",
+            "get-spans",
+            "get-trace",
+            "upsert-prompt",
+            "get-prompt-by-identifier",
+            "add-prompt-version-tag"
+        ]
     )
     
     system_instruction = get_system_instruction(phoenix_project)
